@@ -1,22 +1,31 @@
 /**
- * Relay of device reports to the Dynagrid Logstash relay.
+ * Relay of device reports to the Dynagrid Logstash relay (Elastic).
  *
- * Every device report that decoded as a stored format (V1 or V2, with a device
- * UID) is also POSTed, byte for byte, to the URL in `PAYLOAD_FORWARD_URL` —
- * the same request this endpoint receives: the raw binary frame as
- * `application/octet-stream`. Nothing is decoded or rebuilt. Logstash decodes
- * the frame and sends it to ThingsBoard DEV and PROD, per device
- * (SW_DynagridCloud_Logstash, glpi-inventory-iot.csv).
+ * Elastic is where a device report must land first: the moment a report has
+ * decoded as a stored format (V1 or V2, with a device UID) it is POSTed, byte
+ * for byte, to the URL in `PAYLOAD_FORWARD_URL` — the same request this
+ * endpoint receives: the raw binary frame as `application/octet-stream`.
+ * Nothing is decoded or rebuilt. Logstash decodes the frame and sends it to
+ * ThingsBoard DEV and PROD, per device (SW_DynagridCloud_Logstash,
+ * glpi-inventory-iot.csv). Only once the relay has answered does the endpoint
+ * store the report in Supabase, which is a complementary copy.
  *
  * When `PAYLOAD_FORWARD_URL` is not set (or is not an https URL), nothing is
  * forwarded. The URL lives in the environment, not in the code.
  *
- * It is best-effort: it runs after the device has had its answer, never
- * throws, gives up after `FORWARD_TIMEOUT_MS` and only logs a failure.
+ * The device does not retry, so a failed attempt is retried here (up to
+ * `FORWARD_ATTEMPTS`, each bounded by `FORWARD_TIMEOUT_MS`). It never throws:
+ * the outcome is a value, and a report the relay never accepted is logged on
+ * one `FORWARD_FAILED` line with the frame in hex, so it can be replayed.
  */
 
 export const FORWARD_URL_ENV = "PAYLOAD_FORWARD_URL";
-export const FORWARD_TIMEOUT_MS = 10_000;
+/** Ceiling on one attempt. */
+export const FORWARD_TIMEOUT_MS = 6_000;
+/** Attempts before giving up on a report. */
+export const FORWARD_ATTEMPTS = 3;
+/** Wait before the 2nd and 3rd attempt. */
+export const FORWARD_BACKOFF_MS = [500, 1_500] as const;
 
 const OCTET_STREAM = "application/octet-stream";
 
@@ -84,26 +93,91 @@ export function shouldForward(
   return !explicitEnvironment && isOctetStream(contentType) && !!deviceUid;
 }
 
-/** POST the frame to the forward target. Never rejects. */
+export type ForwardOutcome =
+  | { ok: true; status: number; attempts: number }
+  | { ok: false; reason: string; attempts: number };
+
+/**
+ * Whether an answer is worth another attempt: no answer at all, a server
+ * error or a 429. Any other 4xx would be refused again the same way.
+ */
+function retryable(status: number | null): boolean {
+  return status === null || status >= 500 || status === 429;
+}
+
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Hex of the frame, for the `FORWARD_FAILED` replay line. */
+export function toHex(body: Uint8Array): string {
+  return Array.from(body, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * POST the frame to the forward target until the relay answers 2xx, a
+ * non-retryable status comes back, or `FORWARD_ATTEMPTS` run out. Never
+ * rejects.
+ *
+ * A timed-out attempt may still have reached the relay, so a retry can
+ * duplicate a report in Elastic; a lost report is the worse outcome.
+ */
 export async function forwardPayload(
   body: Uint8Array,
   url: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  try {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: { "Content-Type": OCTET_STREAM },
-      body: body as BodyInit,
-      signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      console.error(`Payload forward answered ${response.status}`);
+  sleep: (ms: number) => Promise<void> = wait,
+): Promise<ForwardOutcome> {
+  let reason = "not attempted";
+  for (let attempt = 1; attempt <= FORWARD_ATTEMPTS; attempt += 1) {
+    let status: number | null = null;
+    try {
+      const response = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": OCTET_STREAM },
+        body: body as BodyInit,
+        signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
+      });
+      status = response.status;
+      // Free the connection: the relay's answer body is not used.
+      await response.body?.cancel().catch(() => {});
+      if (response.ok) return { ok: true, status, attempts: attempt };
+      reason = `answered ${status}`;
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
     }
-  } catch (error) {
     console.error(
-      "Payload forward failed:",
-      error instanceof Error ? error.message : error,
+      `Payload forward attempt ${attempt}/${FORWARD_ATTEMPTS} failed: ${reason}`,
+    );
+    if (!retryable(status) || attempt === FORWARD_ATTEMPTS) {
+      return { ok: false, reason, attempts: attempt };
+    }
+    await sleep(FORWARD_BACKOFF_MS[attempt - 1] ?? 0);
+  }
+  return { ok: false, reason, attempts: FORWARD_ATTEMPTS };
+}
+
+/**
+ * Forward a device report and, if the relay never accepted it, log one
+ * self-contained `FORWARD_FAILED` line with the frame, to replay by hand.
+ */
+export async function forwardDeviceReport(
+  body: Uint8Array,
+  url: string,
+  deviceUid: string | null,
+  receivedAt: Date,
+  fetchImpl: typeof fetch = fetch,
+  sleep?: (ms: number) => Promise<void>,
+): Promise<ForwardOutcome> {
+  const outcome = await forwardPayload(body, url, fetchImpl, sleep);
+  if (!outcome.ok) {
+    console.error(
+      `FORWARD_FAILED ${JSON.stringify({
+        device_uid: deviceUid,
+        received_at: receivedAt.toISOString(),
+        reason: outcome.reason,
+        attempts: outcome.attempts,
+        hex: toHex(body),
+      })}`,
     );
   }
+  return outcome;
 }

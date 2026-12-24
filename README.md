@@ -239,7 +239,7 @@ cp .env.example .env
 | `NEXT_PUBLIC_SUPABASE_URL`        | yes\*    | Supabase project URL                                     |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY`   | yes\*    | Supabase anonymous (public) key                          |
 | `SUPABASE_SERVICE_ROLE_KEY`       | no       | Service-role key (server-only; optional admin operations)|
-| `PAYLOAD_FORWARD_URL`             | no       | https URL of the Dynagrid Logstash relay. Every device report (V1/V2, with UID) is copied there byte for byte; empty = no copy |
+| `PAYLOAD_FORWARD_URL`             | no       | https URL of the Dynagrid Logstash relay (Elastic). Every device report (V1/V2, with UID) is sent there byte for byte **before** it is stored; empty = no forward |
 
 \* Required for storage and the *Received Payloads* list. The decoder,
 Playground, and `POST /api/payloads` decoding still work without them (payloads
@@ -416,6 +416,28 @@ shown rather than swallowed behind a `204`. Naming an environment the
 application has no data source for is a `404` — never another environment's
 table.
 
+### Elastic first, then the database
+
+Elastic is the primary destination of a device report; Supabase keeps a
+complementary copy. As soon as a device report has decoded as V1/V2 with a UID,
+it is POSTed byte for byte to the Logstash relay in `PAYLOAD_FORWARD_URL`
+([`lib/payload-forward.ts`](lib/payload-forward.ts)), and the database write
+starts only once the relay has answered:
+
+1. **Forward.** Up to `FORWARD_ATTEMPTS` (3) attempts of `FORWARD_TIMEOUT_MS`
+   (6 s) each, 0.5 s and 1.5 s apart. A network error, a timeout, a `5xx` or a
+   `429` is retried; any other `4xx` is not. A retry after a timeout can
+   duplicate a report in Elastic — preferred to losing it.
+2. **Store.** Then the report goes to its table through the ingest queue below.
+   A report the relay never accepted **is still stored**, and is logged on one
+   `FORWARD_FAILED` line with the frame in hex so it can be replayed to the
+   relay by hand.
+
+The device's `204` waits for the whole chain at most `INLINE_STORE_BUDGET_MS`
+(2 s); the rest finishes in `after()`, within the route's `maxDuration` (60 s:
+about 20 s of forward plus 30 s of write and retry queue at worst). Dashboard
+writes (`?environment=`) are not forwarded.
+
 ### Many devices at once: the ingest queue
 
 Devices report at the same instant and do not retry, so a device report never
@@ -425,8 +447,9 @@ waits long for the database ([`lib/payload-ingest.ts`](lib/payload-ingest.ts)):
    `MAX_CONCURRENT_WRITES` (4) per environment and server instance; a burst
    waits its turn instead of opening a request per device. REE and Development
    have separate limiters, so a Development burst never delays a REE write.
-2. **Inline, then background.** The device's `204` waits for its write at most
-   `INLINE_STORE_BUDGET_MS` (2 s); the rest finishes in `after()`. The device
+2. **Inline, then background.** The device's `204` waits for the forward and
+   the write at most `INLINE_STORE_BUDGET_MS` (2 s); the rest finishes in
+   `after()`. The device
    token is learned only after the report is stored.
 3. **Retry queue.** A write the database rejects or does not answer within
    `STORE_TIMEOUT_MS` is parked in `payload_ingest_queue`, rows ready to insert
@@ -709,7 +732,7 @@ power stage decodes as unknown.
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
    - `SUPABASE_SERVICE_ROLE_KEY` (optional)
-   - `PAYLOAD_FORWARD_URL` (optional; copy of the device reports to the Logstash relay)
+   - `PAYLOAD_FORWARD_URL` (optional; the Logstash relay every device report is sent to first)
 3. Deploy.
 
 The `POST /api/payloads` route is an App Router Route Handler pinned to the

@@ -21,15 +21,18 @@ import {
 import { learnDeviceToken, parseBearerToken } from "@/lib/device-auth";
 import { cursorFilter, nextCursor, parseCursor } from "@/lib/payload-cursor";
 import {
-  forwardPayload,
+  forwardDeviceReport,
   forwardUrl,
   shouldForward,
+  type ForwardOutcome,
 } from "@/lib/payload-forward";
 import {
   ingestDeviceReport,
   INLINE_STORE_BUDGET_MS,
   settleWithin,
+  type IngestOutcome,
 } from "@/lib/payload-ingest";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createIngestClient } from "@/lib/supabase/ingest";
 import type { PayloadAnalysis } from "@/lib/payload-decoder";
 import { after, NextRequest, NextResponse } from "next/server";
@@ -38,8 +41,9 @@ import { after, NextRequest, NextResponse } from "next/server";
 // full request buffer is available via request.arrayBuffer().
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-// Room for a write that outlives the device's answer (lib/payload-ingest) to
-// finish, or to reach the retry queue, inside after().
+// Room for the forward to Elastic (lib/payload-forward, at most ~20 s with its
+// retries) and then the write (lib/payload-ingest, at most ~30 s including the
+// retry queue) to finish inside after(), once the device has its answer.
 export const maxDuration = 60;
 
 // Map a decode error code to an HTTP status.
@@ -74,22 +78,23 @@ function requestedEnvironment(request: NextRequest) {
  * Devices send no `environment`, and the endpoint then picks the table from the
  * payload itself: a decoded device UID listed in the REE schema's
  * `writeDeviceUids` stores the payload in `payloads_REE`; any other device is
- * stored in `public.payloads`. The device gets its 204 once the payload has
- * decoded and the write has finished or `INLINE_STORE_BUDGET_MS` has passed,
- * whichever comes first: a burst of devices reporting at once no longer waits
- * on the database. A write that fails is parked in the retry queue, never
- * redirected to the other table (lib/payload-ingest).
+ * stored in `public.payloads`.
+ *
+ * A device report goes to Elastic first: it is forwarded, byte for byte, to the
+ * Logstash relay in `PAYLOAD_FORWARD_URL` (lib/payload-forward) as soon as it
+ * has decoded, and only once the relay has answered is it written to Supabase,
+ * a complementary copy. A report the relay never accepted is still stored, so
+ * a relay outage never costs the database copy too. The device gets its 204
+ * once both have finished or `INLINE_STORE_BUDGET_MS` has passed, whichever
+ * comes first; the rest finishes in after(). A write that fails is parked in
+ * the retry queue, never redirected to the other table (lib/payload-ingest).
  *
  * A request that *names* an environment comes from the dashboard. That choice
  * is honoured as given — no UID-based rerouting — and a storage failure is then
  * the answer: it is reported with its database message rather than swallowed
  * behind a 204. That is what makes the REE device-UID constraint visible
  * instead of silent. A rejected write is never retried against another
- * environment.
- *
- * A device report sent as `application/octet-stream` is also forwarded, byte
- * for byte, to the Logstash relay in `PAYLOAD_FORWARD_URL` (lib/payload-forward)
- * after the response — whatever the environment and the storage outcome.
+ * environment. Dashboard writes are not forwarded.
  */
 export async function POST(request: NextRequest) {
   const explicitEnvironment =
@@ -128,23 +133,10 @@ export async function POST(request: NextRequest) {
         : new NextResponse(null, { status: 400 });
     }
 
-    // Every device report is also relayed, unchanged, to the Logstash relay —
-    // once the device has had its answer (lib/payload-forward).
-    const forwardTarget = forwardUrl();
-    if (
-      forwardTarget &&
-      shouldForward(
-        analysis.decoded.device_uid,
-        request.headers.get("content-type"),
-        explicitEnvironment,
-      )
-    ) {
-      after(() => forwardPayload(bytes, forwardTarget));
-    }
-
-    // A device is on the other end: answer it without waiting on the database.
+    // A device is on the other end: Elastic first, then the database, and the
+    // device's answer waits on neither for long.
     if (!explicitEnvironment) {
-      return await acceptDeviceReport(request, analysis);
+      return await acceptDeviceReport(request, analysis, bytes);
     }
 
     try {
@@ -267,69 +259,59 @@ export async function POST(request: NextRequest) {
 }
 
 /**
- * Store an unaddressed device report and answer the device with 204.
+ * Relay an unaddressed device report to Elastic, then store it, and answer the
+ * device with 204.
  *
- * The table follows the device UID. The write goes through the per-environment
- * queue of lib/payload-ingest: the answer waits for it at most
- * `INLINE_STORE_BUDGET_MS`, and whatever is left — the write, or its retry
- * entry — finishes in after(). The device's token is learned only once the
- * report is stored, so the remote-config bookkeeping never delays a report.
+ * Order matters: the forward to the Logstash relay starts the moment the
+ * report has decoded, and the database write starts only once the relay has
+ * answered (or every attempt has failed — the report is then still stored).
+ * The table follows the device UID and the write goes through the
+ * per-environment queue of lib/payload-ingest. The answer waits for the whole
+ * chain at most `INLINE_STORE_BUDGET_MS`; whatever is left finishes in after().
+ * The device's token is learned only once the report is stored, so the
+ * remote-config bookkeeping never delays a report.
  */
 async function acceptDeviceReport(
   request: NextRequest,
   analysis: PayloadAnalysis,
+  bytes: Uint8Array,
 ): Promise<NextResponse> {
-  const accepted = () => new NextResponse(null, { status: 204 });
   const deviceUid = analysis.decoded.device_uid;
+  const receivedAt = new Date();
 
-  // The mapping lives in code, so this only fails if the code itself is wrong.
-  const resolution = resolveEnvironment(environmentForDeviceUid(deviceUid));
-  if (!resolution.ok) {
-    console.error("Device report not routable:", resolution.error.details);
-    return accepted();
-  }
-  const { environment, table, schema } = resolution.value;
+  // 1. Elastic, first and immediately.
+  const forwardTarget = forwardUrl();
+  const forwarding: Promise<ForwardOutcome | null> =
+    forwardTarget &&
+    shouldForward(deviceUid, request.headers.get("content-type"), false)
+      ? forwardDeviceReport(bytes, forwardTarget, deviceUid, receivedAt)
+      : Promise.resolve(null);
 
-  let rows;
-  try {
-    rows = rowsForSchema(schema, analysis, {
-      ip:
-        request.headers.get("x-forwarded-for") ||
-        request.headers.get("x-real-ip"),
-      userAgent: request.headers.get("user-agent"),
-    });
-  } catch (error) {
-    if (error instanceof PayloadInsertError) {
-      // The payload did decode, so the contract stays what it has always
-      // been: 204, with the reason in the server log.
-      console.error(`Payload not storable in ${table}:`, error.message);
-      return accepted();
-    }
-    throw error;
-  }
-
-  let supabase;
-  try {
-    supabase = createIngestClient();
-  } catch (error) {
-    console.error(
-      "Skipping payload storage:",
-      error instanceof Error ? error.message : "Unknown error",
-    );
-    return accepted();
-  }
-
-  const storing = ingestDeviceReport(supabase, {
-    environment,
-    table,
-    rows,
-    deviceUid,
-    receivedAt: new Date(),
-  });
-
+  // Everything the write needs from the request is read now: the request is
+  // gone by the time a background write runs.
+  const meta = {
+    ip:
+      request.headers.get("x-forwarded-for") ||
+      request.headers.get("x-real-ip"),
+    userAgent: request.headers.get("user-agent"),
+  };
   const token = parseBearerToken(request.headers.get("authorization"));
+
+  // 2. Supabase, once the relay has answered.
+  const pipeline = forwarding.then(async (forward) => ({
+    forward,
+    store: await storeDeviceReport(analysis, meta, receivedAt),
+  }));
+
   after(async () => {
-    const outcome = await storing;
+    const { forward, store } = await pipeline;
+    if (forward && !forward.ok) {
+      console.warn(
+        `Device report not accepted by the forward relay (${deviceUid}): ${forward.reason}`,
+      );
+    }
+    if (!store) return;
+    const { outcome, table, supabase } = store;
     if (outcome.status !== "stored") {
       console.warn(`Device report ${outcome.status} (${table}): ${outcome.reason}`);
     }
@@ -339,8 +321,57 @@ async function acceptDeviceReport(
     if (token) await learnDeviceToken(supabase, token, deviceUid);
   });
 
-  await settleWithin(storing, INLINE_STORE_BUDGET_MS);
-  return accepted();
+  await settleWithin(pipeline, INLINE_STORE_BUDGET_MS);
+  return new NextResponse(null, { status: 204 });
+}
+
+/**
+ * Store a device report in the table its UID routes to. Never rejects: a
+ * report that cannot be routed, built or sent to the database is logged and
+ * answers null — the device still gets its 204, as it always has.
+ */
+async function storeDeviceReport(
+  analysis: PayloadAnalysis,
+  meta: { ip: string | null; userAgent: string | null },
+  receivedAt: Date,
+): Promise<{
+  outcome: IngestOutcome;
+  table: string;
+  supabase: SupabaseClient;
+} | null> {
+  const deviceUid = analysis.decoded.device_uid;
+
+  // The mapping lives in code, so this only fails if the code itself is wrong.
+  const resolution = resolveEnvironment(environmentForDeviceUid(deviceUid));
+  if (!resolution.ok) {
+    console.error("Device report not routable:", resolution.error.details);
+    return null;
+  }
+  const { environment, table, schema } = resolution.value;
+
+  let rows;
+  let supabase;
+  try {
+    rows = rowsForSchema(schema, analysis, meta);
+    supabase = createIngestClient();
+  } catch (error) {
+    console.error(
+      error instanceof PayloadInsertError
+        ? `Payload not storable in ${table}:`
+        : "Skipping payload storage:",
+      error instanceof Error ? error.message : "Unknown error",
+    );
+    return null;
+  }
+
+  const outcome = await ingestDeviceReport(supabase, {
+    environment,
+    table,
+    rows,
+    deviceUid,
+    receivedAt,
+  });
+  return { outcome, table, supabase };
 }
 
 /**

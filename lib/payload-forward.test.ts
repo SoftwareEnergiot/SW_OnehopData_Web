@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  FORWARD_ATTEMPTS,
   FORWARD_URL_ENV,
   forwardConfig,
+  forwardDeviceReport,
   forwardPayload,
   forwardUrl,
   isOctetStream,
   shouldForward,
+  toHex,
 } from "@/lib/payload-forward";
 
 const REE_UID = "00:12:4B:00:38:A8:3D:90";
@@ -90,15 +93,85 @@ describe("forwardPayload", () => {
     expect(init.headers).toEqual({ "Content-Type": OCTET });
   });
 
+  it("answers ok after one attempt when the relay accepts", async () => {
+    const fetchImpl = vi.fn(async () => new Response("ok", { status: 200 }));
+    await expect(forwardPayload(BODY, URL_OK, fetchImpl)).resolves.toEqual({
+      ok: true,
+      status: 200,
+      attempts: 1,
+    });
+  });
+
+  it("retries a server error or an unreachable host, then succeeds", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const sleep = vi.fn(async () => {});
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+    await expect(
+      forwardPayload(BODY, URL_OK, fetchImpl, sleep),
+    ).resolves.toEqual({ ok: true, status: 200, attempts: 3 });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a 4xx the relay would refuse again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 400 }));
+    await expect(
+      forwardPayload(BODY, URL_OK, fetchImpl, async () => {}),
+    ).resolves.toEqual({ ok: false, reason: "answered 400", attempts: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after FORWARD_ATTEMPTS and logs the frame for replay", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 502 }));
+    const outcome = await forwardDeviceReport(
+      BODY,
+      URL_OK,
+      REE_UID,
+      new Date("2026-12-24T00:00:00Z"),
+      fetchImpl,
+      async () => {},
+    );
+
+    expect(outcome).toEqual({
+      ok: false,
+      reason: "answered 502",
+      attempts: FORWARD_ATTEMPTS,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(FORWARD_ATTEMPTS);
+    const line = errors.mock.calls
+      .map((c) => String(c[0]))
+      .find((m) => m.startsWith("FORWARD_FAILED "));
+    expect(JSON.parse(line!.slice("FORWARD_FAILED ".length))).toEqual({
+      device_uid: REE_UID,
+      received_at: "2026-12-24T00:00:00.000Z",
+      reason: "answered 502",
+      attempts: FORWARD_ATTEMPTS,
+      hex: "0100124b",
+    });
+  });
+
+  it("hex-encodes the frame byte for byte", () => {
+    expect(toHex(new Uint8Array([0x00, 0x0f, 0xff]))).toBe("000fff");
+  });
+
   it("never rejects on an error status or an unreachable host", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
+    const noWait = async () => {};
     await expect(
       forwardPayload(
         BODY,
         URL_OK,
         vi.fn(async () => new Response(null, { status: 500 })),
+        noWait,
       ),
-    ).resolves.toBeUndefined();
+    ).resolves.toMatchObject({ ok: false });
     await expect(
       forwardPayload(
         BODY,
@@ -106,7 +179,8 @@ describe("forwardPayload", () => {
         vi.fn(async () => {
           throw new TypeError("fetch failed");
         }),
+        noWait,
       ),
-    ).resolves.toBeUndefined();
+    ).resolves.toMatchObject({ ok: false, reason: "fetch failed" });
   });
 });
